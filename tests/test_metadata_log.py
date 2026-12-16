@@ -658,6 +658,57 @@ class TestReadLog:
         with pytest.raises(CorruptBatch, match=f"byte position 0 in {path}"):
             read_log(tmp_path)
 
+    def test_finds_end_and_voters_without_decoding_data_batches(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        write_segment(
+            tmp_path,
+            0,
+            voters_batch(voters_record(0, 1, 2), offset=0),
+            data_batch(offset=1, record_count=3),
+            voters_batch(voters_record(0, 1), offset=4, epoch=2),
+            data_batch(offset=5, record_count=2, epoch=2),
+            data_batch(offset=7, epoch=3),
+        )
+        full = summarize(read_batches(list_segments(tmp_path)))
+
+        log = read_log(tmp_path)
+
+        assert log is not None
+        assert full is not None
+        assert log.end == full.end
+        assert log.voters == full.voters
+
+    def test_does_not_validate_checksum_of_data_batches_before_the_last(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        write_segment(
+            tmp_path,
+            0,
+            voters_batch(voters_record(0, 1, 2), offset=0),
+            corrupt_batch(offset=1),
+            data_batch(offset=2, epoch=2),
+        )
+
+        log = read_log(tmp_path)
+
+        assert log is not None
+        assert log.end == LogEnd(last_offset=i64(2), partition_leader_epoch=i32(2))
+        assert log.voters == voters_record(0, 1, 2)
+
+    def test_raises_corrupt_batch_for_corrupt_control_batch_before_the_last(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        voters = voters_batch(voters_record(0, 1, 2), offset=0)
+        corrupt_voters = voters[:-1] + bytes((voters[-1] ^ 0xFF,))
+        path = write_segment(tmp_path, 0, corrupt_voters, data_batch(offset=1))
+
+        with pytest.raises(CorruptBatch, match=f"byte position 0 in {path}"):
+            read_log(tmp_path)
+
 
 class TestFindVoter:
     def test_returns_voter(self) -> None:

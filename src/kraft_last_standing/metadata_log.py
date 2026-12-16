@@ -58,6 +58,7 @@ VOTERS_RECORD_TYPE: Final = i16(6)
 _SIZE_POSITION: Final = 8
 _LOG_OVERHEAD: Final = 12
 _HEADER_SIZE_UP_TO_MAGIC: Final = 17
+_ATTRIBUTES_POSITION: Final = 21
 _MIN_BATCH_SIZE: Final = 14
 
 _write_voters_record: Final = entity_writer(VotersRecord)
@@ -116,9 +117,18 @@ def _file_size(file: BinaryIO) -> int:
     return os.fstat(file.fileno()).st_size
 
 
-def _parse_batches(path: Path, file: BinaryIO, end: int) -> Iterator[RecordBatch]:
+def _parse_batches(
+    path: Path,
+    file: BinaryIO,
+    end: int,
+    *,
+    skip_data_batches: bool = False,
+) -> Iterator[RecordBatch]:
     """
     Parse the record batches before byte position ``end``, reading one batch at a time.
+
+    With ``skip_data_batches``, only control batches and the last batch are decoded,
+    which is all summarize() needs. The other batches aren't checksummed.
     """
     file.seek(0)
     position = 0
@@ -127,19 +137,35 @@ def _parse_batches(path: Path, file: BinaryIO, end: int) -> Iterator[RecordBatch
         if len(header) < _LOG_OVERHEAD:
             raise CorruptBatch(path, position)
         size, _ = read_int32(header, _SIZE_POSITION)
-        if size < _MIN_BATCH_SIZE or position + _LOG_OVERHEAD + size > end:
+        next_position = position + _LOG_OVERHEAD + size
+        if size < _MIN_BATCH_SIZE or next_position > end:
             raise CorruptBatch(path, position)
+        if skip_data_batches and next_position < end:
+            file.seek(position + _ATTRIBUTES_POSITION)
+            attributes, _ = read_int16(file.read(2), 0)
+            if not attributes & CONTROL_FLAG_MASK:
+                file.seek(next_position)
+                position = next_position
+                continue
+            file.seek(position + _LOG_OVERHEAD)
         try:
             batch, _ = read_batch(header + file.read(size), 0)
         except (ValueError, DecodeError) as exception:
             raise CorruptBatch(path, position) from exception
-        position += _LOG_OVERHEAD + size
+        position = next_position
         yield batch
 
 
-def _read_batches(path: Path) -> Iterator[RecordBatch]:
+def _read_batches(
+    path: Path, *, skip_data_batches: bool = False
+) -> Iterator[RecordBatch]:
     with path.open("rb") as file:
-        yield from _parse_batches(path, file, _file_size(file))
+        yield from _parse_batches(
+            path,
+            file,
+            _file_size(file),
+            skip_data_batches=skip_data_batches,
+        )
 
 
 def read_batches(segments: SortedSegments) -> Iterator[RecordBatch]:
@@ -302,7 +328,7 @@ def summarize(
 
 
 def snapshot_voters(snapshot: Snapshot) -> VotersRecord | None:
-    summary = summarize(_read_batches(snapshot.path))
+    summary = summarize(_read_batches(snapshot.path, skip_data_batches=True))
     return None if summary is None else summary.voters
 
 
@@ -375,6 +401,7 @@ def _summarize_segment(segment: Segment, voters_from: int) -> _SegmentSummary:
             segment.path,
             file,
             size if position is None else position,
+            skip_data_batches=True,
         )
         return _SegmentSummary(
             segment=segment,
